@@ -1,0 +1,408 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Breast Cancer Diagnostic Classifier — Random Forest</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='css/style.css') }}" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="container topbar-inner">
+      <div>
+        <div class="badge-pill">Clinical ML Pipeline • Wisconsin Breast Cancer Dataset</div>
+        <h1>Breast Cancer Diagnostic Classifier</h1>
+        <p class="subtitle">
+          Random Forest Bagged Ensemble • Pearson Collinearity Filtering • RFE Biomarkers • Sensitivity-Tuned Threshold
+        </p>
+      </div>
+      <div class="kpi-strip">
+        <div class="kpi-card">
+          <span class="kpi-label">Sensitivity (Recall)</span>
+          <span class="kpi-value accent-emerald">{{ "%.1f"|format(summary.evaluation.tuned_threshold_metrics.recall_sensitivity * 100) }}%</span>
+        </div>
+        <div class="kpi-card">
+          <span class="kpi-label">ROC-AUC</span>
+          <span class="kpi-value accent-sky">{{ "%.4f"|format(summary.evaluation.tuned_threshold_metrics.roc_auc) }}</span>
+        </div>
+        <div class="kpi-card">
+          <span class="kpi-label">PR-AUC</span>
+          <span class="kpi-value accent-purple">{{ "%.4f"|format(summary.evaluation.tuned_threshold_metrics.pr_auc) }}</span>
+        </div>
+        <div class="kpi-card">
+          <span class="kpi-label">Tuned Threshold</span>
+          <span class="kpi-value accent-amber">{{ "%.2f"|format(optimal_threshold) }}</span>
+        </div>
+      </div>
+    </div>
+  </header>
+
+  <nav class="tabs-bar">
+    <div class="container tabs-inner">
+      <button class="tab-btn active" data-tab="predictor">1. Live Diagnostic Predictor</button>
+      <button class="tab-btn" data-tab="features">2. Feature Selection &amp; EDA</button>
+      <button class="tab-btn" data-tab="metrics">3. Clinical Metrics &amp; Curves</button>
+    </div>
+  </nav>
+
+  <main class="container main-content">
+    <!-- TAB 1: PREDICTOR -->
+    <section id="tab-predictor" class="tab-panel active">
+      <div class="grid-2col">
+        <!-- Left: Biomarker Inputs -->
+        <div class="card">
+          <div class="card-header">
+            <h2>Biopsy Morphometric Biomarkers</h2>
+            <p class="muted">Adjust the {{ selected_features|length }} RFE-selected biomarkers or load a real held-out test case.</p>
+          </div>
+
+          <div class="preset-bar">
+            <span class="preset-label">Test Presets:</span>
+            {% for case in sample_cases.benign %}
+            <button type="button" class="btn btn-benign preset-btn" data-group="benign" data-index="{{ loop.index0 }}">
+              {{ case.id }}
+            </button>
+            {% endfor %}
+            {% for case in sample_cases.malignant %}
+            <button type="button" class="btn btn-malignant preset-btn" data-group="malignant" data-index="{{ loop.index0 }}">
+              {{ case.id }}
+            </button>
+            {% endfor %}
+            <button type="button" class="btn btn-ghost" id="reset-btn">Reset Median</button>
+          </div>
+
+          <div class="threshold-box">
+            <div class="threshold-header">
+              <label for="threshold-slider">
+                <strong>Clinical Decision Threshold:</strong>
+                <span id="threshold-display" class="mono">{{ "%.2f"|format(optimal_threshold) }}</span>
+              </label>
+              <button type="button" class="btn-link" id="restore-threshold-btn">
+                Restore Optimal ({{ "%.2f"|format(optimal_threshold) }})
+              </button>
+            </div>
+            <input
+              type="range"
+              id="threshold-slider"
+              min="0.10"
+              max="0.85"
+              step="0.01"
+              value="{{ optimal_threshold }}"
+            />
+            <div class="threshold-hints">
+              <span>0.10 (Max Sensitivity)</span>
+              <span>0.50 (Default)</span>
+              <span>0.85 (Max Specificity)</span>
+            </div>
+          </div>
+
+          <form id="predict-form" class="biomarker-grid">
+            {% for feat in selected_features %}
+            {% set st = feature_stats[feat] %}
+            <div class="feature-input-card">
+              <div class="feature-top">
+                <label for="input-{{ feat }}">{{ feat }}</label>
+                <input
+                  type="number"
+                  class="feature-num"
+                  id="input-{{ feat }}"
+                  name="{{ feat }}"
+                  min="{{ st.min }}"
+                  max="{{ st.max }}"
+                  step="any"
+                  value="{{ st.median }}"
+                  required
+                />
+              </div>
+              <input
+                type="range"
+                class="feature-range"
+                data-target="input-{{ feat }}"
+                min="{{ st.min }}"
+                max="{{ st.max }}"
+                step="{{ ((st.max - st.min) / 200)|round(5) }}"
+                value="{{ st.median }}"
+              />
+              <div class="feature-bounds">
+                <span>Min: {{ st.min }}</span>
+                <span>Benign μ: {{ st.benign_mean }}</span>
+                <span>Malig μ: {{ st.malignant_mean }}</span>
+              </div>
+            </div>
+            {% endfor %}
+
+            <div class="form-actions">
+              <button type="submit" class="btn btn-primary btn-lg" id="predict-btn">
+                Run Diagnostic Classification
+              </button>
+            </div>
+          </form>
+        </div>
+
+        <!-- Right: Prediction Output -->
+        <div class="stack">
+          <div class="card result-card" id="result-card">
+            <div class="card-header">
+              <h2>Diagnostic Assessment</h2>
+              <span class="mono muted" id="result-threshold-tag">Threshold: {{ "%.2f"|format(optimal_threshold) }}</span>
+            </div>
+
+            <div class="diagnosis-banner" id="diagnosis-banner">
+              <div class="diagnosis-label">PREDICTED CLASSIFICATION</div>
+              <div class="diagnosis-value" id="diagnosis-value">—</div>
+              <div class="risk-tier" id="risk-tier">Adjust biomarkers or select a preset case and click Run.</div>
+            </div>
+
+            <div class="prob-section">
+              <div class="prob-row">
+                <span>Malignancy Probability</span>
+                <strong class="mono" id="malig-prob-text">0.0%</strong>
+              </div>
+              <div class="prob-bar-bg">
+                <div class="prob-bar-fill" id="malig-prob-bar" style="width: 0%"></div>
+                <div class="prob-threshold-marker" id="prob-threshold-marker" style="left: {{ optimal_threshold * 100 }}%"></div>
+              </div>
+              <div class="prob-row muted small">
+                <span>Benign Probability: <strong id="benign-prob-text" class="mono">0.0%</strong></span>
+                <span>Decision Cutoff: <strong id="cutoff-text" class="mono">{{ "%.1f"|format(optimal_threshold * 100) }}%</strong></span>
+              </div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <h2>Biomarker Clinical Breakdown</h2>
+              <p class="muted">Sorted by Random Forest Gini Importance</p>
+            </div>
+            <div class="table-wrap">
+              <table class="data-table" id="breakdown-table">
+                <thead>
+                  <tr>
+                    <th>Biomarker</th>
+                    <th>Input</th>
+                    <th>Gini Imp.</th>
+                    <th>Benign μ</th>
+                    <th>Malig. μ</th>
+                    <th>Profile</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr>
+                    <td colspan="6" class="muted center">Run a prediction to inspect biomarker alignment.</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 2: FEATURE SELECTION & EDA -->
+    <section id="tab-features" class="tab-panel">
+      <div class="pipeline-funnel">
+        <div class="funnel-step">
+          <span class="funnel-num">{{ summary.dataset.raw_features_count }}</span>
+          <span class="funnel-label">Raw Morphometric Features</span>
+        </div>
+        <div class="funnel-arrow">→</div>
+        <div class="funnel-step">
+          <span class="funnel-num">{{ summary.feature_selection.features_after_correlation_filter }}</span>
+          <span class="funnel-label">After Pearson Filter (|r| ≤ {{ summary.feature_selection.correlation_threshold }})</span>
+        </div>
+        <div class="funnel-arrow">→</div>
+        <div class="funnel-step highlight">
+          <span class="funnel-num">{{ summary.feature_selection.rfe_selected_features|length }}</span>
+          <span class="funnel-label">RFE-Selected Biomarkers</span>
+        </div>
+      </div>
+
+      <div class="grid-2col">
+        <div class="card">
+          <div class="card-header">
+            <h2>Pearson Correlation Matrix</h2>
+            <p class="muted">Computed strictly on the training split to prevent data leakage.</p>
+          </div>
+          <img
+            src="{{ url_for('static', filename='plots/correlation_heatmap.png') }}"
+            alt="Pearson Correlation Heatmap"
+            class="plot-img"
+          />
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <h2>Gini Feature Importance (RFE Biomarkers)</h2>
+            <p class="muted">Mean decrease in impurity across {{ summary.model.best_params.n_estimators }} bagged decision trees.</p>
+          </div>
+          <img
+            src="{{ url_for('static', filename='plots/gini_importance.png') }}"
+            alt="Gini Feature Importance"
+            class="plot-img"
+          />
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <h2>Multi-Collinear Features Removed (|r| &gt; {{ summary.feature_selection.correlation_threshold }})</h2>
+          <p class="muted">Redundant cellular measurements isolated during exploratory correlation filtering.</p>
+        </div>
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>Dropped Feature</th>
+                <th>Highly Correlated With</th>
+                <th>Pearson |r|</th>
+              </tr>
+            </thead>
+            <tbody>
+              {% for item in summary.feature_selection.dropped_collinear_features %}
+              <tr>
+                <td class="mono">{{ item.dropped_feature }}</td>
+                <td class="mono">{{ item.correlated_with }}</td>
+                <td class="mono accent-amber">{{ "%.4f"|format(item.pearson_r) }}</td>
+              </tr>
+              {% endfor %}
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 3: CLINICAL METRICS & CURVES -->
+    <section id="tab-metrics" class="tab-panel">
+      <div class="grid-2col">
+        <div class="card">
+          <div class="card-header">
+            <h2>Threshold Optimization Comparison (Held-Out Test Set)</h2>
+            <p class="muted">Default 0.50 cutoff vs. F2-optimized clinical threshold ({{ "%.2f"|format(optimal_threshold) }})</p>
+          </div>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>Metric</th>
+                  <th>Default (0.50)</th>
+                  <th>Tuned ({{ "%.2f"|format(optimal_threshold) }})</th>
+                </tr>
+              </thead>
+              <tbody>
+                {% set d = summary.evaluation.default_threshold_metrics %}
+                {% set t = summary.evaluation.tuned_threshold_metrics %}
+                <tr>
+                  <td><strong>Sensitivity (Malignant Recall)</strong></td>
+                  <td class="mono">{{ "%.2f"|format(d.recall_sensitivity * 100) }}%</td>
+                  <td class="mono accent-emerald"><strong>{{ "%.2f"|format(t.recall_sensitivity * 100) }}%</strong></td>
+                </tr>
+                <tr>
+                  <td>Specificity</td>
+                  <td class="mono">{{ "%.2f"|format(d.specificity * 100) }}%</td>
+                  <td class="mono">{{ "%.2f"|format(t.specificity * 100) }}%</td>
+                </tr>
+                <tr>
+                  <td>Precision (PPV)</td>
+                  <td class="mono">{{ "%.2f"|format(d.precision * 100) }}%</td>
+                  <td class="mono">{{ "%.2f"|format(t.precision * 100) }}%</td>
+                </tr>
+                <tr>
+                  <td>F1-Score</td>
+                  <td class="mono">{{ "%.4f"|format(d.f1_score) }}</td>
+                  <td class="mono">{{ "%.4f"|format(t.f1_score) }}</td>
+                </tr>
+                <tr>
+                  <td>F2-Score (Recall-Weighted)</td>
+                  <td class="mono">{{ "%.4f"|format(d.f2_score) }}</td>
+                  <td class="mono accent-emerald">{{ "%.4f"|format(t.f2_score) }}</td>
+                </tr>
+                <tr>
+                  <td>ROC-AUC</td>
+                  <td class="mono">{{ "%.4f"|format(d.roc_auc) }}</td>
+                  <td class="mono accent-sky">{{ "%.4f"|format(t.roc_auc) }}</td>
+                </tr>
+                <tr>
+                  <td>PR-AUC</td>
+                  <td class="mono">{{ "%.4f"|format(d.pr_auc) }}</td>
+                  <td class="mono accent-purple">{{ "%.4f"|format(t.pr_auc) }}</td>
+                </tr>
+                <tr>
+                  <td><strong>Critical False Negatives (Missed Malignant)</strong></td>
+                  <td class="mono">{{ d.confusion_matrix.fn }}</td>
+                  <td class="mono accent-emerald"><strong>{{ t.confusion_matrix.fn }}</strong></td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <h2>Tuned Random Forest Hyperparameters</h2>
+            <p class="muted">Selected via {{ summary.model.cv_folds }}-Fold Stratified Cross-Validation GridSearchCV</p>
+          </div>
+          <div class="params-grid">
+            <div class="param-item">
+              <span class="param-key">CV Best ROC-AUC</span>
+              <span class="param-val accent-sky">{{ "%.4f"|format(summary.model.best_cv_roc_auc) }}</span>
+            </div>
+            {% for k, v in summary.model.best_params.items() %}
+            <div class="param-item">
+              <span class="param-key">{{ k }}</span>
+              <span class="param-val">{{ v }}</span>
+            </div>
+            {% endfor %}
+          </div>
+          <div class="cm-wrap">
+            <img
+              src="{{ url_for('static', filename='plots/confusion_matrix.png') }}"
+              alt="Confusion Matrix"
+              class="plot-img"
+            />
+          </div>
+        </div>
+      </div>
+
+      <div class="grid-2col">
+        <div class="card">
+          <div class="card-header">
+            <h2>ROC &amp; Precision-Recall Curves</h2>
+          </div>
+          <img
+            src="{{ url_for('static', filename='plots/roc_pr_curves.png') }}"
+            alt="ROC and PR Curves"
+            class="plot-img"
+          />
+        </div>
+        <div class="card">
+          <div class="card-header">
+            <h2>Clinical Threshold Sweep</h2>
+          </div>
+          <img
+            src="{{ url_for('static', filename='plots/threshold_optimization.png') }}"
+            alt="Threshold Optimization Curve"
+            class="plot-img"
+          />
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="footer">
+    <div class="container">
+      <p>
+        Breast Cancer Classification Using Random Forest • Built with scikit-learn &amp; Flask • For educational &amp; research demonstration only (not a substitute for clinical pathology).
+      </p>
+    </div>
+  </footer>
+
+  <script>
+    window.APP_CONFIG = {
+      optimalThreshold: {{ optimal_threshold|tojson }},
+      sampleCases: {{ sample_cases|tojson }},
+      featureStats: {{ feature_stats|tojson }}
+    };
+  </script>
+  <script src="{{ url_for('static', filename='js/app.js') }}"></script>
+</body>
+</html>
